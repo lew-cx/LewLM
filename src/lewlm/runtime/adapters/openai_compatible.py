@@ -2308,9 +2308,29 @@ def _expanded_image_paths(source_path: Path) -> list[Path]:
 
 
 def _image_media_type(path: Path, *, default_media_type: str | None) -> str:
-    if isinstance(default_media_type, str) and default_media_type.startswith("image/"):
+    # Attachments built from an upload carry the wildcard "image/*", which is not a
+    # media type a data URL may name: Ollama answers "invalid image input". Only a
+    # concrete type is passed through; otherwise the bytes, then the suffix, decide.
+    if isinstance(default_media_type, str) and default_media_type.startswith("image/") and "*" not in default_media_type:
         return default_media_type
-    return _IMAGE_SUFFIX_MEDIA_TYPES.get(path.suffix.casefold(), "image/png")
+    return _sniff_image_media_type(path) or _IMAGE_SUFFIX_MEDIA_TYPES.get(path.suffix.casefold(), "image/png")
+
+
+def _sniff_image_media_type(path: Path) -> str | None:
+    try:
+        with path.open("rb") as handle:
+            head = handle.read(12)
+    except OSError:
+        return None
+    if head.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if head[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "image/webp"
+    return None
 
 
 def _image_detail_value(attachment: Any) -> str | None:

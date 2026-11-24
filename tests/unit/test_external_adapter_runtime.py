@@ -754,6 +754,76 @@ def test_external_adapter_runtime_preserves_image_detail_in_chat_payload(tmp_pat
     assert image_part["image_url"]["detail"] == "high"
 
 
+def test_external_adapter_runtime_names_a_concrete_media_type_for_wildcard_image_attachments(tmp_path: Path, monkeypatch) -> None:
+    # Uploaded images are normalized with media_type "image/*"; a data URL naming
+    # that wildcard is rejected by Ollama as "invalid image input".
+    settings = LewLMSettings(
+        data_dir=tmp_path / "state",
+        external_accelerator_enabled=True,
+        external_accelerator_base_url="http://127.0.0.1:8080",
+    )
+    runtime = LocalOpenAICompatibleAdapterRuntime(settings=settings)
+    png_bytes = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9WlAbI4AAAAASUVORK5CYII=",
+    )
+    sniffed = tmp_path / "0-image_0.jpg"  # named .jpg, holds PNG bytes: the bytes decide
+    sniffed.write_bytes(png_bytes)
+    by_suffix = tmp_path / "1-page.jpeg"  # unrecognized bytes: the suffix decides
+    by_suffix.write_bytes(b"not an image header")
+    manifest = ModelManifest(
+        model_id="demo-vision",
+        display_name="Demo Vision",
+        architecture_family="qwen2_vl",
+        modality=(ModelModality.TEXT, ModelModality.VISION, ModelModality.MULTIMODAL),
+        source_path=str(tmp_path / "demo-vision"),
+        format_type=ModelFormat.MLX,
+        runtime_affinity=(RuntimeAffinity.MLX_VISION,),
+        estimated_memory_mb=768,
+        context_length=8192,
+        conversion_status=ConversionStatus.RUNNABLE,
+        fingerprint="demo-vision-fingerprint",
+        last_validation_result=ModelValidationResult(status=ValidationState.VALID, message="ok"),
+    )
+    chat_payloads: list[dict[str, object]] = []
+
+    def fake_request_json(method: str, path: str, payload: dict[str, object] | None) -> dict[str, object]:
+        if path == "/v1/models":
+            return {"data": [{"id": "demo-vision"}]}
+        assert payload is not None
+        chat_payloads.append(payload)
+        return {
+            "choices": [{"message": {"content": "vision-ready"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        }
+
+    monkeypatch.setattr(runtime, "_request_json", fake_request_json)
+
+    asyncio.run(runtime.load_model(manifest))
+    asyncio.run(
+        runtime.generate(
+            GenerateRequest(
+                model_id=manifest.model_id,
+                messages=[
+                    GenerateMessage(
+                        role="user",
+                        content="Read the pages",
+                        attachments=[
+                            GenerateAttachment(attachment_type="image", name=p.name, source_path=str(p), media_type="image/*")
+                            for p in (sniffed, by_suffix)
+                        ],
+                    ),
+                ],
+                max_tokens=8,
+                temperature=0.0,
+            ),
+        ),
+    )
+
+    urls = [part["image_url"]["url"] for part in chat_payloads[-1]["messages"][0]["content"] if part["type"] == "image_url"]
+    assert urls[0].startswith("data:image/png;base64,")
+    assert urls[1].startswith("data:image/jpeg;base64,")
+
+
 def test_external_adapter_runtime_surfaces_explicit_vision_probe_endpoint_reason(tmp_path: Path, monkeypatch) -> None:
     settings = LewLMSettings(
         data_dir=tmp_path / "state",
